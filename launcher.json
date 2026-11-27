@@ -2,6 +2,7 @@
  "name": "ClipArtCraft",
  "icon": "🖼",
  "about": "The shared clip-art library",
+ "details": "The shared clip-art library for every Craft app: browse, search and drop pictures into your work, with the clip-art server keeping the collection.",
  "group": "Make and design",
  "order": 40,
  "entry": "index.html",
