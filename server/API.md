@@ -72,3 +72,24 @@ for a model, a picture of it), `svg`, `anim` (animated GIF/APNG/WebP), `orig` (t
 `type` (`clipart` | `model`), `style` (flat icon, cartoon, hand-drawn, line art, watercolour, oil painting, 3D render,
 silhouette, photo, pixel art, clip art) and `form` (object, scene, background, tile, border, map, logo, lettering,
 ornament, box art, screenshot). Searching looks in them too. An older database gets the columns when it is opened.
+
+## What apps know about an item: `meta`
+
+An app can keep its own facts about an item beside it: ABDCraft keeps a border piece’s anchors, repeat unit, margins,
+merge zones and where its lines cross each end. They are kept in their own table (`item_meta`: one row per item per
+app), so every app has its own record and the item’s fields stay as they are.
+
+| | |
+|---|---|
+| `POST /api/items`, `PATCH /api/items/ID` with `"meta": { "abdcraft": { … } }` | set an app’s record (`null` removes it); other apps’ records are left alone |
+| `GET /api/items/ID` | the item with `meta`: `{ app: record, … }` |
+| `GET /api/items?meta=abdcraft` | only the items that app has a record for, each with `meta: { abdcraft: record }` |
+
+App names are letters, digits, `-` and `_` (up to 40); a record is any JSON up to 2 MB. Export (ZIP: `library.json`
+items carry `meta`), import, the SQL copy and copying a library to another database all keep them.
+
+ABDCraft’s record (`format: "abd-art"`, `v: 1`): `kind` (seg, corner, design), `for` (the corner it is drawn for),
+`vb` (view box), `unit` (a strip’s repeat: x, y, w, h; y and y+h are the band’s outer and inner edge), `box` (a corner’s
+or design’s margin box), `anchors` (named points: `{ id, at: [x, y] }`), `mz` (merge-zone settings), `ends` (where its
+lines cross each end, 0–1 across the band: `{ a: […], b: […] }`), `src` (the drawing before merging, when it differs
+from the SVG), `stats` (paths, points, made, by).

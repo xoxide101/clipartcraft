@@ -7,6 +7,7 @@
    clipart-server.php/clipart/Name.png. Changes need the key (on the setup page; the apps ask for it once). */
 declare(strict_types=1);
 const VERSION = '1.0';
+const APP_OK = '/^[a-z0-9][a-z0-9_-]{0,39}$/i';
 const COLS = ['id', 'type', 'name', 'original', 'seen', 'matched', 'category', 'style', 'form', 'tags', 'description', 'kind', 'width', 'height', 'frames', 'colours', 'source', 'author', 'licence', 'hash', 'privacy', 'owner', 'sorted', 'added', 'changed', 'files'];
 const FILE_KINDS = ['png', 'svg', 'anim', 'orig', 'thumb', 'model']; // model: a 3D mesh
 // a thumbnail (at most 160 pixels, see-through kept) made from a picture, when this PHP has GD; else null
@@ -108,6 +109,8 @@ class Library {
       kind VARCHAR(20), width INTEGER, height INTEGER, frames INTEGER, colours INTEGER, source VARCHAR(500), author VARCHAR(200), licence VARCHAR(200),
       hash VARCHAR(64), privacy VARCHAR(60), owner VARCHAR(60), sorted VARCHAR(120), added VARCHAR(40), changed VARCHAR(40), files $big)" . ($this->mysql ? ' CHARACTER SET utf8mb4' : ''));
     if ($this->mysql) $this->db->exec('CREATE TABLE IF NOT EXISTS files (item VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, name VARCHAR(250), data LONGBLOB, PRIMARY KEY (item, kind))');
+    // what apps know about an item (ABDCraft: its anchors, repeat unit, margins, merge zones …): one row per item per app
+    $this->db->exec("CREATE TABLE IF NOT EXISTS item_meta (item VARCHAR(40) NOT NULL, app VARCHAR(40) NOT NULL, data $big, changed VARCHAR(40), PRIMARY KEY (item, app))" . ($this->mysql ? ' CHARACTER SET utf8mb4' : ''));
     // columns added since the first version: an older database gets them now
     foreach (['type VARCHAR(20)', 'style VARCHAR(40)', 'form VARCHAR(40)', 'original VARCHAR(200)', 'seen VARCHAR(200)', 'matched VARCHAR(200)', 'privacy VARCHAR(60)', 'owner VARCHAR(60)', 'sorted VARCHAR(120)'] as $c) try { $this->db->exec("ALTER TABLE items ADD COLUMN $c"); } catch (Throwable $e) { /* has it */ }
     if ($this->mysql) { try { $this->db->exec('ALTER TABLE items MODIFY privacy VARCHAR(60)'); } catch (Throwable $e) { /* already */ } }
@@ -121,8 +124,8 @@ class Library {
   private function nocase(): string { return $this->mysql ? '' : ' COLLATE NOCASE'; }
   // (starts: names beginning with these letters, or '0-9' (a digit) or '#' (neither a letter nor a digit): the A–Z bar)
   // (unsorted: only the pictures no AI has sorted yet: what the maintenance tool asks for)
-  function filter(string $text, ?string $cat, ?string $type = null, bool $everyone = true, ?string $since = null, string $starts = '', bool $unsorted = false): array {
-    $w = []; $a = []; if ($unsorted) $w[] = "COALESCE(sorted, '') = ''";
+  function filter(string $text, ?string $cat, ?string $type = null, bool $everyone = true, ?string $since = null, string $starts = '', bool $unsorted = false, string $meta = ''): array {
+    $w = []; $a = []; if ($unsorted) $w[] = "COALESCE(sorted, '') = ''"; if ($meta !== '') { $w[] = 'id IN (SELECT item FROM item_meta WHERE app = ?)'; $a[] = $meta; }
     if ($starts === '0-9') $w[] = "(SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"; elseif ($starts === '#') $w[] = "NOT (UPPER(SUBSTR(name, 1, 1)) BETWEEN 'A' AND 'Z' OR SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"; elseif ($starts !== '') { $w[] = "LOWER(name) LIKE ? ESCAPE '!'"; $a[] = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($starts)) . '%'; } if (!$everyone) { [$sw, $sa] = $this->see(); $w[] = $sw; array_push($a, ...$sa); } if ($since) { $w[] = 'changed > ?'; $a[] = $since; } if ($type) { $w[] = "COALESCE(type, 'clipart') = ?"; $a[] = $type; } $all = $this->mysql ? "CONCAT_WS(' ', name, original, seen, matched, tags, category, style, form, description)" : "(COALESCE(name,'') || ' ' || COALESCE(original,'') || ' ' || COALESCE(seen,'') || ' ' || COALESCE(matched,'') || ' ' || COALESCE(tags,'') || ' ' || COALESCE(category,'') || ' ' || COALESCE(style,'') || ' ' || COALESCE(form,'') || ' ' || COALESCE(description,''))";
     foreach (preg_split('/\s+/', mb_strtolower($text), -1, PREG_SPLIT_NO_EMPTY) as $word) { $w[] = "LOWER($all) LIKE ?"; $a[] = "%$word%"; }
     if ($cat !== null) { $w[] = "COALESCE(category, '') = ?"; $a[] = $cat; }
@@ -130,9 +133,18 @@ class Library {
   }
   // (order 'changed': the order they were added or changed, new ones at the end: a reader paging through while pictures are
   // being added misses none; else by name)
-  function list(string $text = '', ?string $cat = null, int $limit = 200, int $offset = 0, ?string $type = null, bool $all = true, ?string $since = null, string $order = '', string $starts = '', bool $unsorted = false): array {
-    [$w, $a] = $this->filter($text, $cat, $type, $all, $since, $starts, $unsorted);
+  function list(string $text = '', ?string $cat = null, int $limit = 200, int $offset = 0, ?string $type = null, bool $all = true, ?string $since = null, string $order = '', string $starts = '', bool $unsorted = false, string $meta = ''): array {
+    [$w, $a] = $this->filter($text, $cat, $type, $all, $since, $starts, $unsorted, $meta);
     return ['total' => (int) $this->q("SELECT COUNT(*) n FROM items $w", $a)[0]['n'], 'items' => array_map([$this, 'row'], $this->q("SELECT * FROM items $w ORDER BY " . ($order === 'changed' ? 'changed, id' : "name{$this->nocase()}") . " LIMIT $limit OFFSET $offset", $a))];
+  }
+  // app meta: { app: data } for one item; one app's data for many items; set (null removes)
+  function get_meta(string $id): array { $o = []; foreach ($this->q('SELECT app, data FROM item_meta WHERE item = ?', [$id]) as $r) $o[$r['app']] = json_decode((string) $r['data'], true); return $o; }
+  function meta_for(array $ids, string $app): array { if (!$ids) return []; $o = []; foreach ($this->q('SELECT item, data FROM item_meta WHERE app = ? AND item IN (' . implode(',', array_fill(0, count($ids), '?')) . ')', array_merge([$app], $ids)) as $r) $o[$r['item']] = json_decode((string) $r['data'], true); return $o; }
+  function put_meta(string $id, string $app, $data): void {
+    if (!preg_match(APP_OK, $app)) fail(400, 'An app name in meta is letters, digits, - and _ (up to 40).');
+    if ($data === null) { $this->q('DELETE FROM item_meta WHERE item = ? AND app = ?', [$id, $app]); return; }
+    $j = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE); if (strlen($j) > 2000000) fail(413, "The $app meta is too big (2 MB at most).");
+    $this->q(($this->mysql ? 'REPLACE' : 'INSERT OR REPLACE') . ' INTO item_meta (item, app, data, changed) VALUES (?, ?, ?, ?)', [$id, $app, $j, now()]);
   }
   function get(string $id): ?array { return $this->row($this->q('SELECT * FROM items WHERE id = ?', [$id])[0] ?? null); }
   function by_name(string $n): ?array { return $this->row($this->q("SELECT * FROM items WHERE name = ?{$this->nocase()}", [$n])[0] ?? null); }
@@ -196,9 +208,10 @@ class Library {
     }
     $r = []; foreach (COLS as $c) $r[] = $c === 'tags' ? (is_array($it['tags'] ?? null) ? implode(', ', $it['tags']) : ($it['tags'] ?? '')) : ($c === 'files' ? json_encode((object) $it['files']) : ($it[$c] ?? null));
     $this->q(($this->mysql ? 'REPLACE' : 'INSERT OR REPLACE') . ' INTO items (' . implode(',', COLS) . ') VALUES (' . implode(',', array_fill(0, count(COLS), '?')) . ')', $r);
+    if (isset($meta['meta']) && is_array($meta['meta'])) foreach ($meta['meta'] as $app => $data) $this->put_meta($it['id'], (string) $app, $data);
     return $this->get($it['id']);
   }
-  function remove(string $id): bool { $it = $this->get($id); if (!$it) return false; foreach ($it['files'] as $f) @unlink($this->files . '/' . $f); if ($this->mysql) $this->q('DELETE FROM files WHERE item = ?', [$id]); $this->q('DELETE FROM items WHERE id = ?', [$id]); return true; }
+  function remove(string $id): bool { $it = $this->get($id); if (!$it) return false; foreach ($it['files'] as $f) @unlink($this->files . '/' . $f); if ($this->mysql) $this->q('DELETE FROM files WHERE item = ?', [$id]); $this->q('DELETE FROM item_meta WHERE item = ?', [$id]); $this->q('DELETE FROM items WHERE id = ?', [$id]); return true; }
 }
 
 // ------------------------------------------------------------------ http
@@ -243,8 +256,10 @@ function issued_key(string $k, string $url): ?array {
   if (!preg_match('/^ck-[a-f0-9]{32}$/', $k)) return null;
   $dir = __DIR__ . '/data'; $f = "$dir/akey-" . hash('sha256', $k) . '.json';
   if (is_file($f) && filemtime($f) > time() - 60) { $u = json_decode((string) file_get_contents($f), true); return is_array($u) && $u ? $u : null; }
-  $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 4, 'ignore_errors' => true, 'header' => "x-craft-appkey: $k
-Host: " . ($_SERVER['HTTP_HOST'] ?? 'localhost') . "
+  $ctx = stream_context_create(['http' => ['method' => 'GET', 'timeout' => 4, 'ignore_errors' => true, 'header' => "x-craft-appkey: $k
+
+Host: " . ($_SERVER['HTTP_HOST'] ?? 'localhost') . "
+
 "]]);
   $r = json_decode((string) @file_get_contents('http://127.0.0.1:' . ($_SERVER['SERVER_PORT'] ?? 80) . "$url/api/appkeys/check?app=clipartcraft", false, $ctx), true);
   $u = is_array($r) && !empty($r['ok']) ? ['name' => (string) $r['name'], 'right' => (string) $r['right']] : null;
@@ -313,7 +328,7 @@ if (($p[0] ?? '') === 'api' && ($p[1] ?? '') === 'setup') {
     try { $from = $lib_of($j['from'] ?? null); $to = $lib_of($j['to'] ?? null); } catch (Throwable $e) { fail(500, $e->getMessage()); }
     $n = 0;
     try { for ($off = 0; ; $off += 200) { $r = $from->list('', null, 200, $off); if (!$r['items']) break;
-      foreach ($r['items'] as $it) { $pics = []; foreach ($it['files'] as $k => $f) { $pics[$k] = $from->read_file($it, $k); $pics[$k . 'Ext'] = ext_of($f); } $meta = $it; unset($meta['files'], $meta['id']); $to->save($meta, $pics); $n++; } } }
+      foreach ($r['items'] as $it) { $pics = []; foreach ($it['files'] as $k => $f) { $pics[$k] = $from->read_file($it, $k); $pics[$k . 'Ext'] = ext_of($f); } $meta = $it; $meta['meta'] = $from->get_meta($it['id']); unset($meta['files'], $meta['id']); $to->save($meta, $pics); $n++; } } }
     catch (Throwable $e) { fail(500, "Copying stopped after $n items: " . $e->getMessage()); }
     out(200, ['copied' => $n, 'from' => $from->name, 'to' => $to->name]);
   }
@@ -369,11 +384,13 @@ try {
     header('Content-Disposition: attachment; filename="' . slug($lib->name) . ' clip art' . ($sqlite ? ' (SQLite)' : '') . '.sql"');
     echo '-- Craft clip-art library “' . $lib->name . '”, ' . now() . ": the items and their pictures (files).\n-- " . ($sqlite ? 'SQLite: sqlite3 clipart.sqlite < this.sql' : 'MySQL/MariaDB: mysql -u USER -p DATABASE < this.sql, or phpMyAdmin › Import') . "\n";
     if (!$sqlite) echo "SET NAMES utf8mb4;\n";
+    echo "DROP TABLE IF EXISTS item_meta;\nCREATE TABLE IF NOT EXISTS item_meta (item VARCHAR(40) NOT NULL, app VARCHAR(40) NOT NULL, data $big, changed VARCHAR(40), PRIMARY KEY (item, app))$cs;\n";
     echo "DROP TABLE IF EXISTS items;\nDROP TABLE IF EXISTS files;\nCREATE TABLE IF NOT EXISTS items (id VARCHAR(40) PRIMARY KEY, type VARCHAR(20), name VARCHAR(200) NOT NULL, original VARCHAR(200), seen VARCHAR(200), matched VARCHAR(200), category VARCHAR(200), style VARCHAR(40), form VARCHAR(40), tags $big, description $big, kind VARCHAR(20), width INTEGER, height INTEGER, frames INTEGER, colours INTEGER, source VARCHAR(500), author VARCHAR(200), licence VARCHAR(200), hash VARCHAR(64), privacy VARCHAR(60), owner VARCHAR(60), sorted VARCHAR(120), added VARCHAR(40), changed VARCHAR(40), files $big)$cs;\n";
     echo 'CREATE TABLE IF NOT EXISTS files (item VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, name VARCHAR(250), data ' . ($sqlite ? 'BLOB' : 'LONGBLOB') . ", PRIMARY KEY (item, kind))$cs;\nBEGIN;\n";
     for ($off = 0; ; $off += 200) { $r = $lib->list('', null, 200, $off); if (!$r['items']) break;
       foreach ($r['items'] as $it) { $v = []; foreach (COLS as $c) $v[] = $q($c === 'tags' ? implode(', ', $it['tags']) : ($c === 'files' ? json_encode((object) $it['files'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : ($it[$c] ?? null)));
         echo 'INSERT INTO items (' . implode(', ', COLS) . ') VALUES (' . implode(', ', $v) . ");\n";
+        foreach ($lib->get_meta($it['id']) as $app => $data) echo 'INSERT INTO item_meta (item, app, data, changed) VALUES (' . $q($it['id']) . ', ' . $q((string) $app) . ', ' . $q(json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) . ', ' . $q($it['changed'] ?? null) . ");\n";
         foreach ($it['files'] as $k => $f) { $b = $lib->read_file($it, $k); if ($b !== null) echo 'INSERT INTO files (item, kind, name, data) VALUES (' . $q($it['id']) . ', ' . $q($k) . ', ' . $q($f) . ", X'" . bin2hex($b) . "');\n"; }
         flush(); }
       if ($off + count($r['items']) >= $r['total']) break; }
@@ -387,7 +404,7 @@ try {
       $z = new ZipArchive(); $z->open($tmp, ZipArchive::OVERWRITE); $list = []; $used = [];
       for ($off = 0; ; $off += 500) { $r = $lib->list($Q['q'] ?? '', $Q['category'] ?? null, 500, $off, $Q['type'] ?? null, $see_all); if (!$r['items']) break;
         foreach ($r['items'] as $it) { $b0 = slug($it['name']); $b = $b0; $k = 2; while (isset($used[strtolower($b)])) $b = $b0 . '_' . $k++; $used[strtolower($b)] = 1;
-          $e = $it; unset($e['files']); foreach ($it['files'] as $fk => $f) { $nm = $b . ($fk === 'png' || $fk === 'svg' ? '' : ".$fk") . '.' . ext_of($f); $bytes = $lib->read_file($it, $fk); if ($bytes !== null) { $z->addFromString($nm, $bytes); $e[$fk] = $nm; } }
+          $e = $it; unset($e['files']); $m = $lib->get_meta($it['id']); if ($m) $e['meta'] = $m; foreach ($it['files'] as $fk => $f) { $nm = $b . ($fk === 'png' || $fk === 'svg' ? '' : ".$fk") . '.' . ext_of($f); $bytes = $lib->read_file($it, $fk); if ($bytes !== null) { $z->addFromString($nm, $bytes); $e[$fk] = $nm; } }
           $list[] = $e; } }
       $z->addFromString('library.json', json_encode(['library' => $lib->name, 'made' => now(), 'by' => 'Craft clip-art server (PHP)', 'items' => $list], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)); $z->close();
       $data = file_get_contents($tmp); @unlink($tmp); out(200, $data, 'application/zip', ['Content-Disposition' => 'attachment; filename="' . slug($lib->name) . ' clip art.zip"']);
@@ -399,13 +416,13 @@ try {
     $made = [];
     foreach ($items as $it) { $pics = []; foreach (FILE_KINDS as $k) if (!empty($it[$k]) && isset($by[$it[$k]])) { $pics[$k] = $z->getFromIndex($by[$it[$k]]); $pics[$k . 'Ext'] = ext_of($it[$k]); }
       if (!isset($pics['png']) && !isset($pics['svg']) && !isset($pics['anim']) && !isset($pics['model'])) continue;
-      $meta = array_intersect_key($it, array_flip(array_diff(COLS, ['id', 'files']))); if (!empty($Q['category']) && empty($meta['category'])) $meta['category'] = $Q['category']; if (isset($Q['privacy'])) $meta['privacy'] = $Q['privacy'] === 'me' ? 'me' : '';
+      $meta = array_intersect_key($it, array_flip(array_diff(COLS, ['id', 'files']))); if (isset($it['meta']) && is_array($it['meta'])) $meta['meta'] = $it['meta']; if (!empty($Q['category']) && empty($meta['category'])) $meta['category'] = $Q['category']; if (isset($Q['privacy'])) $meta['privacy'] = $Q['privacy'] === 'me' ? 'me' : '';
       $made[] = $shown($lib, $lib->save($meta, $pics)); }
     $z->close(); @unlink($tmp); out(200, ['added' => count($made), 'items' => $made]);
   }
   if ($what === 'items') {
     $id = $p[2] ?? null;
-    if (!$id && $method === 'GET') { $r = $lib->list($Q['q'] ?? '', $Q['category'] ?? null, min((int) ($Q['limit'] ?? 200) ?: 200, 5000), (int) ($Q['offset'] ?? 0), $Q['type'] ?? null, $see_all, ($Q['since'] ?? '') !== '' ? (string) $Q['since'] : null, (string) ($Q['order'] ?? ''), (string) ($Q['starts'] ?? ''), !empty($Q['unsorted'])); out(200, ['total' => $r['total'], 'hidden' => $may_write ? 0 : (int) $lib->list('', null, 1, 0, null, true)['total'] - (int) $lib->list('', null, 1, 0, null, false)['total'], 'items' => array_map(fn ($it) => $shown($lib, $it), $r['items'])]); } // (hidden: pictures only for me, left out of this list because the key was not sent)
+    if (!$id && $method === 'GET') { $r = $lib->list($Q['q'] ?? '', $Q['category'] ?? null, min((int) ($Q['limit'] ?? 200) ?: 200, 5000), (int) ($Q['offset'] ?? 0), $Q['type'] ?? null, $see_all, ($Q['since'] ?? '') !== '' ? (string) $Q['since'] : null, (string) ($Q['order'] ?? ''), (string) ($Q['starts'] ?? ''), !empty($Q['unsorted']), $mq = preg_match(APP_OK, (string) ($Q['meta'] ?? '')) ? (string) $Q['meta'] : ''); $M = $mq !== '' ? $lib->meta_for(array_column($r['items'], 'id'), $mq) : null; out(200, ['total' => $r['total'], 'hidden' => $may_write ? 0 : (int) $lib->list('', null, 1, 0, null, true)['total'] - (int) $lib->list('', null, 1, 0, null, false)['total'], 'items' => array_map(function ($it) use ($shown, $lib, $M, $mq) { $x = $shown($lib, $it); if ($M !== null) $x['meta'] = [$mq => $M[$it['id']] ?? null]; return $x; }, $r['items'])]); } // (hidden: pictures only for me, left out of this list because the key was not sent)
     if ((!$id && $method === 'POST') || ($id && $method === 'PATCH')) {
       $j = json_decode($body() ?: '{}', true) ?: []; $pics = [];
       foreach (FILE_KINDS as $k) if (array_key_exists($k, $j)) { $pics[$k] = $j[$k] === null ? null : ($k === 'svg' && empty($j['svgBase64']) ? $j[$k] : base64_decode($j[$k])); $pics[$k . 'Ext'] = $j[$k . 'Ext'] ?? null; unset($j[$k]); }
@@ -413,10 +430,10 @@ try {
       if ($id && !$can_change($lib->get($id))) fail(403, 'That picture was added by someone else: an editor or the admin changes it.');
       if (!$id) $j['owner'] = $me_name; else unset($j['owner']);
       if (array_key_exists('privacy', $j)) { $pv = (string) $j['privacy']; if (!($pv === '' || $pv === 'me' || (preg_match('/^(co|loc):[\w-]{1,40}$/', $pv) && ($see_all || in_array($pv, $groups, true))))) fail(400, 'Who may see it: everyone, only me, one of your companies or one of your locations.'); }
-      $j['id'] = $id ?: ($j['id'] ?? null); out($id ? 200 : 201, $shown($lib, $lib->save($j, $pics)));
+      $j['id'] = $id ?: ($j['id'] ?? null); $x = $shown($lib, $lib->save($j, $pics)); $x['meta'] = (object) $lib->get_meta($x['id']); out($id ? 200 : 201, $x);
     }
     if ($id && isset($p[3]) && $method === 'PUT') { if (!$lib->get($id)) fail(404, 'No such item.'); if (!$can_change($lib->get($id))) fail(403, 'That picture was added by someone else.'); out(200, $shown($lib, $lib->save(['id' => $id], [$p[3] => $body(), $p[3] . 'Ext' => $Q['ext'] ?? ($p[3] === 'svg' ? 'svg' : 'png')]))); }
-    if ($id && $method === 'GET') { $it = $lib->get($id) ?: $lib->by_name($id); if (!$can_see($it)) $it = null; $it ? out(200, $shown($lib, $it)) : fail(404, 'No such item.'); }
+    if ($id && $method === 'GET') { $it = $lib->get($id) ?: $lib->by_name($id); if (!$can_see($it)) $it = null; if (!$it) fail(404, 'No such item.'); $x = $shown($lib, $it); $x['meta'] = (object) $lib->get_meta($it['id']); out(200, $x); }
     if ($id && $method === 'DELETE' && !($key_ok || $arole === 'admin' || $can_change($lib->get($id)))) fail(403, 'Deleting pictures others added is for the clip-art admin.');
     if ($id && $method === 'DELETE') $lib->remove($id) ? out(200, ['deleted' => $id]) : fail(404, 'No such item.');
   }

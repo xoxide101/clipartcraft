@@ -96,16 +96,19 @@ function sqliteDb(dir) {
   const { DatabaseSync } = require('node:sqlite');
   fs.mkdirSync(path.join(dir, 'files'), { recursive: true });
   const d = new DatabaseSync(path.join(dir, 'clipart.sqlite'));
-  d.exec(SCHEMA('TEXT')); for (const c of ADDED) try { d.exec(`ALTER TABLE items ADD COLUMN ${c}`); } catch (e) { /* has it */ } d.exec('CREATE INDEX IF NOT EXISTS items_type ON items(type); CREATE INDEX IF NOT EXISTS items_name ON items(name); CREATE INDEX IF NOT EXISTS items_cat ON items(category); CREATE INDEX IF NOT EXISTS items_hash ON items(hash)');
+  d.exec(SCHEMA('TEXT')); d.exec(META_TABLE('TEXT')); for (const c of ADDED) try { d.exec(`ALTER TABLE items ADD COLUMN ${c}`); } catch (e) { /* has it */ } d.exec('CREATE INDEX IF NOT EXISTS items_type ON items(type); CREATE INDEX IF NOT EXISTS items_name ON items(name); CREATE INDEX IF NOT EXISTS items_cat ON items(category); CREATE INDEX IF NOT EXISTS items_hash ON items(hash)');
   const q = (sql, ...a) => d.prepare(sql).all(...a), one = (sql, ...a) => d.prepare(sql).get(...a);
   return {
     kind: 'sqlite', where: dir, filesDir: path.join(dir, 'files'),
-    async list({ q: text = '', category = null, type = null, limit = 200, offset = 0, all = true, since = '', order = '', starts = '', unsorted = false } = {}) { const [w, a] = filter(text, category, type, all, since, starts, unsorted); return { total: one(`SELECT COUNT(*) n FROM items ${w}`, ...a).n, items: q(`SELECT * FROM items ${w} ORDER BY ${order === 'changed' ? 'changed, id' : 'name COLLATE NOCASE'} LIMIT ? OFFSET ?`, ...a, +limit, +offset).map(fromRow) }; },
+    async list({ q: text = '', category = null, type = null, limit = 200, offset = 0, all = true, since = '', order = '', starts = '', unsorted = false, meta = '' } = {}) { const [w, a] = filter(text, category, type, all, since, starts, unsorted, meta); return { total: one(`SELECT COUNT(*) n FROM items ${w}`, ...a).n, items: q(`SELECT * FROM items ${w} ORDER BY ${order === 'changed' ? 'changed, id' : 'name COLLATE NOCASE'} LIMIT ? OFFSET ?`, ...a, +limit, +offset).map(fromRow) }; },
     async get(id) { return fromRow(one('SELECT * FROM items WHERE id = ?', id)); },
     async byName(name) { return fromRow(one('SELECT * FROM items WHERE name = ? COLLATE NOCASE', name)); },
     async namesLike(base) { return q("SELECT id, name FROM items WHERE name = ? COLLATE NOCASE OR name LIKE ? ESCAPE '\\'", base, base.replace(/[\\%_]/g, '\\$&') + '\\_%'); },
     async put(it) { const r = toRow(it); d.prepare(`INSERT OR REPLACE INTO items (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`).run(...COLS.map((c) => r[c])); return it; },
-    async remove(id) { d.prepare('DELETE FROM items WHERE id = ?').run(id); },
+    async remove(id) { d.prepare('DELETE FROM items WHERE id = ?').run(id); d.prepare('DELETE FROM item_meta WHERE item = ?').run(id); },
+    async getMeta(id) { return metaRows(q('SELECT app, data FROM item_meta WHERE item = ?', id)); },
+    async putMeta(id, app, data) { if (data === null || data === undefined) d.prepare('DELETE FROM item_meta WHERE item = ? AND app = ?').run(id, app); else d.prepare('INSERT OR REPLACE INTO item_meta (item, app, data, changed) VALUES (?, ?, ?, ?)').run(id, app, JSON.stringify(data), new Date().toISOString()); },
+    async metaFor(ids, app) { if (!ids.length) return {}; return Object.fromEntries(q(`SELECT item, data FROM item_meta WHERE app = ? AND item IN (${ids.map(() => '?').join(',')})`, app, ...ids).map((r) => { try { return [r.item, JSON.parse(r.data)]; } catch (e) { return [r.item, null]; } })); },
     async letters({ q: text = '', category = null, all = true, starts = '', depth = 1 } = {}) { const [w, a] = filter(text, category, null, all, '', starts), e = depth >= 3 ? 'LOWER(SUBSTR(name, 1, 3))' : 'UPPER(SUBSTR(name, 1, 1))'; return q(`SELECT ${e} k, COUNT(*) n FROM items ${w} GROUP BY ${e} ORDER BY ${e}`, ...a); },
     async categories(all = true) { return q(`SELECT COALESCE(category, '') category, COUNT(*) n FROM items ${all ? '' : "WHERE COALESCE(privacy, '') <> 'me' "}GROUP BY COALESCE(category, '') ORDER BY category`); },
     async close() { d.close(); },
@@ -115,8 +118,8 @@ function sqliteDb(dir) {
 // (starts: names beginning with these letters, or '0-9' (a digit) or '#' (neither a letter nor a digit): the A–Z bar)
 const startsOk = (name, s) => { if (!s) return true; const c = String(name || '').charAt(0); return s === '0-9' ? /[0-9]/.test(c) : s === '#' ? !/[a-z0-9]/i.test(c) : String(name || '').toLowerCase().startsWith(String(s).toLowerCase()); };
 // (unsorted: only the pictures no AI has sorted yet: what the maintenance tool asks for)
-function filter(text, category, type, all = true, since = '', starts = '', unsorted = false) {
-  const w = [], a = []; if (unsorted) w.push("COALESCE(sorted, '') = ''");
+function filter(text, category, type, all = true, since = '', starts = '', unsorted = false, meta = '') {
+  const w = [], a = []; if (unsorted) w.push("COALESCE(sorted, '') = ''"); if (meta) { w.push('id IN (SELECT item FROM item_meta WHERE app = ?)'); a.push(meta); }
   if (starts === '0-9') w.push("(SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"); else if (starts === '#') w.push("NOT (UPPER(SUBSTR(name, 1, 1)) BETWEEN 'A' AND 'Z' OR SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"); else if (starts) { w.push("LOWER(name) LIKE ? ESCAPE '!'"); a.push(String(starts).toLowerCase().replace(/[!%_]/g, (c) => '!' + c) + '%'); } if (!all) w.push("COALESCE(privacy, '') <> 'me'"); if (since) { w.push('changed > ?'); a.push(String(since)); } if (type) { w.push("COALESCE(type, 'clipart') = ?"); a.push(type); } for (const word of String(text).toLowerCase().split(/\s+/).filter(Boolean)) { w.push("LOWER(CONCAT_WS(' ', name, original, seen, matched, tags, category, style, form, description)) LIKE ?"); a.push(`%${word}%`); }
   if (category !== null && category !== undefined) { w.push("COALESCE(category, '') = ?"); a.push(category); }
   return [w.length ? 'WHERE ' + w.join(' AND ') : '', a];
@@ -145,16 +148,19 @@ function mysqlDb(url) {
     const [r] = await pool.query("SELECT TABLE_COLLATION c FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'items'");
     if (r[0] && !/^utf8mb4/i.test(r[0].c || '')) { dlog('db', `items table is ${r[0].c}: converting it to utf8mb4 (once)`); await pool.query(`ALTER TABLE items CONVERT TO${CS}`); dlog('db', 'items table is utf8mb4 now'); }
   };
-  const pool = mysql.createPool(how(dbName)), ready = made.then(() => pool.query(SCHEMA('MEDIUMTEXT') + CS)).then(() => pool.query(FILES_TABLE + CS)).then(toMb4).then(() => Promise.all(ADDED.map((c) => pool.query(`ALTER TABLE items ADD COLUMN ${c}`).catch(() => {})))).catch((e) => { throw new Error('The MySQL/MariaDB database could not be opened: ' + e.message); });
+  const pool = mysql.createPool(how(dbName)), ready = made.then(() => pool.query(SCHEMA('MEDIUMTEXT') + CS)).then(() => pool.query(FILES_TABLE + CS)).then(() => pool.query(META_TABLE('MEDIUMTEXT') + CS)).then(toMb4).then(() => Promise.all(ADDED.map((c) => pool.query(`ALTER TABLE items ADD COLUMN ${c}`).catch(() => {})))).catch((e) => { throw new Error('The MySQL/MariaDB database could not be opened: ' + e.message); });
   const q = async (sql, a = []) => { await ready; return (await pool.query(sql, a))[0]; };
   return {
     kind: 'mysql', where: `${u.host}${u.pathname}`, filesDir,
-    async list({ q: text = '', category = null, type = null, limit = 200, offset = 0, all = true, since = '', order = '', starts = '', unsorted = false } = {}) { const [w, a] = filter(text, category, type, all, since, starts, unsorted); return { total: (await q(`SELECT COUNT(*) n FROM items ${w}`, a))[0].n, items: (await q(`SELECT * FROM items ${w} ORDER BY ${order === 'changed' ? 'changed, id' : 'name'} LIMIT ? OFFSET ?`, [...a, +limit, +offset])).map(fromRow) }; },
+    async list({ q: text = '', category = null, type = null, limit = 200, offset = 0, all = true, since = '', order = '', starts = '', unsorted = false, meta = '' } = {}) { const [w, a] = filter(text, category, type, all, since, starts, unsorted, meta); return { total: (await q(`SELECT COUNT(*) n FROM items ${w}`, a))[0].n, items: (await q(`SELECT * FROM items ${w} ORDER BY ${order === 'changed' ? 'changed, id' : 'name'} LIMIT ? OFFSET ?`, [...a, +limit, +offset])).map(fromRow) }; },
     async get(id) { return fromRow((await q('SELECT * FROM items WHERE id = ?', [id]))[0]); },
     async byName(name) { return fromRow((await q('SELECT * FROM items WHERE name = ?', [name]))[0]); },
     async namesLike(base) { return q("SELECT id, name FROM items WHERE name = ? OR name LIKE ?", [base, base.replace(/[\\%_]/g, '\\$&') + '\\_%']); },
     async put(it) { const r = toRow(it); await q(`REPLACE INTO items (${COLS.join(',')}) VALUES (${COLS.map(() => '?').join(',')})`, COLS.map((c) => r[c])); return it; },
-    async remove(id) { await q('DELETE FROM items WHERE id = ?', [id]); },
+    async remove(id) { await q('DELETE FROM items WHERE id = ?', [id]); await q('DELETE FROM item_meta WHERE item = ?', [id]); },
+    async getMeta(id) { return metaRows(await q('SELECT app, data FROM item_meta WHERE item = ?', [id])); },
+    async putMeta(id, app, data) { if (data === null || data === undefined) await q('DELETE FROM item_meta WHERE item = ? AND app = ?', [id, app]); else await q('REPLACE INTO item_meta (item, app, data, changed) VALUES (?, ?, ?, ?)', [id, app, JSON.stringify(data), new Date().toISOString()]); },
+    async metaFor(ids, app) { if (!ids.length) return {}; return Object.fromEntries((await q(`SELECT item, data FROM item_meta WHERE app = ? AND item IN (${ids.map(() => '?').join(',')})`, [app, ...ids])).map((r) => { try { return [r.item, JSON.parse(r.data)]; } catch (e) { return [r.item, null]; } })); },
     async letters({ q: text = '', category = null, all = true, starts = '', depth = 1 } = {}) { const [w, a] = filter(text, category, null, all, '', starts), e = depth >= 3 ? 'LOWER(SUBSTR(name, 1, 3))' : 'UPPER(SUBSTR(name, 1, 1))'; return (await q(`SELECT ${e} k, COUNT(*) n FROM items ${w} GROUP BY ${e} ORDER BY ${e}`, a)).map((r) => ({ k: String(r.k), n: Number(r.n) })); },
     async categories(all = true) { return q(`SELECT COALESCE(category, '') category, COUNT(*) n FROM items ${all ? '' : "WHERE COALESCE(privacy, '') <> 'me' "}GROUP BY COALESCE(category, '') ORDER BY category`); },
     // the picture files kept in the database too (every server on it can hand them over, whichever one was sent them)
@@ -165,6 +171,10 @@ function mysqlDb(url) {
     async close() { await pool.end(); },
   };
 }
+// what apps know about an item (ABDCraft: its anchors, repeat unit, margins, merge zones …): one row per item per app, filtered by app
+const META_TABLE = (big) => `CREATE TABLE IF NOT EXISTS item_meta (item VARCHAR(40) NOT NULL, app VARCHAR(40) NOT NULL, data ${big}, changed VARCHAR(40), PRIMARY KEY (item, app))`;
+const APP_OK = /^[a-z0-9][a-z0-9_-]{0,39}$/i;
+const metaRows = (rows) => Object.fromEntries(rows.map((r) => { try { return [r.app, JSON.parse(r.data)]; } catch (e) { return [r.app, null]; } }));
 const FILES_TABLE = 'CREATE TABLE IF NOT EXISTS files (item VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, name VARCHAR(250), data LONGBLOB, PRIMARY KEY (item, kind))';
 
 // JSON + files: library.json beside the pictures (named after the items). The format for export, import and moving.
@@ -176,12 +186,15 @@ function jsonDb(dir) {
   const save = () => fs.writeFileSync(f, JSON.stringify({ library: lib.library, made: new Date().toISOString(), by: 'Craft clip-art server', items: items.map((it) => ({ ...it, ...it.files, files: undefined })) }, null, 1));
   return {
     kind: 'json', where: dir, filesDir: dir, named: true,
-    async list({ q: text = '', category = null, type = null, limit = 200, offset = 0, all = true, since = '', order = '', starts = '', unsorted = false } = {}) { const words = String(text).toLowerCase().split(/\s+/).filter(Boolean), m = items.filter((it) => (all || it.privacy !== 'me') && (!since || String(it.changed || '') > since) && startsOk(it.name, starts) && (!unsorted || !it.sorted) && (category === null || category === undefined || (it.category || '') === category) && words.every((w) => [it.name, it.original, it.seen, it.matched, (it.tags || []).join(' '), it.category, it.style, it.form, it.description].join(' ').toLowerCase().includes(w))).sort((a, b) => (order === 'changed' ? String(a.changed || '').localeCompare(String(b.changed || '')) || String(a.id).localeCompare(String(b.id)) : a.name.localeCompare(b.name, undefined, { numeric: true }))); return { total: m.length, items: m.slice(+offset, +offset + +limit) }; },
+    async list({ q: text = '', category = null, type = null, limit = 200, offset = 0, all = true, since = '', order = '', starts = '', unsorted = false, meta = '' } = {}) { const words = String(text).toLowerCase().split(/\s+/).filter(Boolean), m = items.filter((it) => (!meta || (it.meta && it.meta[meta] != null)) && (all || it.privacy !== 'me') && (!since || String(it.changed || '') > since) && startsOk(it.name, starts) && (!unsorted || !it.sorted) && (category === null || category === undefined || (it.category || '') === category) && words.every((w) => [it.name, it.original, it.seen, it.matched, (it.tags || []).join(' '), it.category, it.style, it.form, it.description].join(' ').toLowerCase().includes(w))).sort((a, b) => (order === 'changed' ? String(a.changed || '').localeCompare(String(b.changed || '')) || String(a.id).localeCompare(String(b.id)) : a.name.localeCompare(b.name, undefined, { numeric: true }))); return { total: m.length, items: m.slice(+offset, +offset + +limit) }; },
     async get(id) { return items.find((it) => it.id === id); },
     async byName(name) { return items.find((it) => it.name.toLowerCase() === String(name).toLowerCase()); },
     async namesLike(base) { const b = base.toLowerCase(); return items.filter((it) => it.name.toLowerCase() === b || it.name.toLowerCase().startsWith(b + '_')); },
     async put(it) { const i = items.findIndex((x) => x.id === it.id); if (i >= 0) items[i] = it; else items.push(it); save(); return it; },
     async remove(id) { const i = items.findIndex((x) => x.id === id); if (i >= 0) items.splice(i, 1); save(); },
+    async getMeta(id) { const it = items.find((x) => x.id === id); return (it && it.meta) || {}; },
+    async putMeta(id, app, data) { const it = items.find((x) => x.id === id); if (!it) return; const m = { ...(it.meta || {}) }; if (data === null || data === undefined) delete m[app]; else m[app] = data; it.meta = Object.keys(m).length ? m : undefined; save(); },
+    async metaFor(ids, app) { return Object.fromEntries(items.filter((x) => ids.includes(x.id) && x.meta && x.meta[app] != null).map((x) => [x.id, x.meta[app]])); },
     async letters({ q: text = '', category = null, all = true, starts = '', depth = 1 } = {}) { const { items: l } = await this.list({ q: text, category, all, starts, limit: 1e9 }), m = new Map(); for (const it of l) { const k = depth >= 3 ? String(it.name).slice(0, 3).toLowerCase() : String(it.name).charAt(0).toUpperCase(); m.set(k, (m.get(k) || 0) + 1); } return [...m].sort().map(([k, n]) => ({ k, n })); },
     async categories(all = true) { const m = new Map(); items.filter((it) => all || it.privacy !== 'me').forEach((it) => m.set(it.category || '', (m.get(it.category || '') || 0) + 1)); return [...m].sort().map(([category, n]) => ({ category, n })); },
     async close() { save(); },
@@ -233,7 +246,9 @@ function library(name, spec) {
     // the picture changed without a new thumbnail: the old one dropped (no picture library here: the picture is shown instead)
     if ((pics.png !== undefined || pics.svg !== undefined) && pics.thumb === undefined && old) pics.thumb = null;
     for (const k of FILE_KINDS) if (pics[k] !== undefined) await setFile(it, k, pics[k] && Buffer.from(pics[k]), pics[k + 'Ext'] || (k === 'svg' ? 'svg' : 'png'));
-    return db.put(it);
+    const put = await db.put(it);
+    if (meta.meta && typeof meta.meta === 'object') for (const [app, data] of Object.entries(meta.meta)) { if (!APP_OK.test(app)) throw Object.assign(new Error('An app name in meta is letters, digits, - and _ (up to 40).'), { code: 400 }); if (data != null && JSON.stringify(data).length > 2e6) throw Object.assign(new Error(`The ${app} meta is too big (2 MB at most).`), { code: 413 }); await db.putMeta(it.id, app, data); }
+    return put;
   }
   const pick = (m) => m.type !== undefined && !TYPES.includes(m.type) ? (() => { throw Object.assign(new Error(`The type is ${TYPES.join(' or ')}.`), { code: 400 }); })() : Object.fromEntries(COLS.filter((c) => !['id', 'files', 'added', 'changed'].includes(c) && m[c] !== undefined).map((c) => [c, m[c]]));
   async function remove(id) { const it = await db.get(id); if (!it) return false; for (const k of Object.keys(it.files)) try { fs.unlinkSync(path.join(db.filesDir, it.files[k])); } catch (e) { /* gone */ } if (db.delBlobs) await db.delBlobs(id); await db.remove(id); return true; }
@@ -245,7 +260,7 @@ async function copyLibrary(from, to, log = console.log) {
   let n = 0; for (let off = 0; ; off += 500) {
     const { items, total } = await from.db.list({ limit: 500, offset: off }); if (!items.length) break;
     for (const it of items) { const pics = {}; for (const k of Object.keys(it.files || {})) { pics[k] = await from.readFileAny(it, k); pics[k + 'Ext'] = extOf(it.files[k]); }
-      const { files, ...meta } = it; await to.save(meta, pics); n++; }
+      const { files, ...meta } = it; const m = await from.db.getMeta(it.id); if (Object.keys(m).length) meta.meta = m; await to.save(meta, pics); n++; }
     log(`  ${Math.min(off + items.length, total)} of ${total}`);
   }
   return n;
@@ -277,11 +292,12 @@ async function* sqlDump(lib, sqlite) {
   yield `-- Craft clip-art library “${lib.name}”, ${new Date().toISOString()}: the items and their pictures (files).\n-- ${sqlite ? 'SQLite: sqlite3 clipart.sqlite < this.sql' : 'MySQL/MariaDB: mysql -u USER -p DATABASE < this.sql, or phpMyAdmin › Import'}\n`;
   if (!sqlite) yield 'SET NAMES utf8mb4;\n';
   const cs = sqlite ? '' : ' CHARACTER SET utf8mb4';
-  yield `DROP TABLE IF EXISTS items;\nDROP TABLE IF EXISTS files;\n${SCHEMA(sqlite ? 'TEXT' : 'MEDIUMTEXT')}${cs};\n${FILES_TABLE.replace('LONGBLOB', sqlite ? 'BLOB' : 'LONGBLOB')}${cs};\nBEGIN;\n`;
+  yield `DROP TABLE IF EXISTS items;\nDROP TABLE IF EXISTS files;\nDROP TABLE IF EXISTS item_meta;\n${SCHEMA(sqlite ? 'TEXT' : 'MEDIUMTEXT')}${cs};\n${META_TABLE(sqlite ? 'TEXT' : 'MEDIUMTEXT')}${cs};\n${FILES_TABLE.replace('LONGBLOB', sqlite ? 'BLOB' : 'LONGBLOB')}${cs};\nBEGIN;\n`;
   for (let off = 0; ; off += 200) {
     const r = await lib.db.list({ limit: 200, offset: off }); if (!r.items.length) break;
     for (const it of r.items) {
       yield `INSERT INTO items (${COLS.join(', ')}) VALUES (${COLS.map((c) => q(c === 'tags' ? (Array.isArray(it.tags) ? it.tags.join(', ') : it.tags) : c === 'files' ? JSON.stringify(it.files || {}) : it[c])).join(', ')});\n`;
+      for (const [app, data] of Object.entries(await lib.db.getMeta(it.id))) yield `INSERT INTO item_meta (item, app, data, changed) VALUES (${q(it.id)}, ${q(app)}, ${q(JSON.stringify(data))}, ${q(it.changed)});\n`;
       for (const k of Object.keys(it.files || {})) { const b = await lib.readFileAny(it, k); if (b) yield `INSERT INTO files (item, kind, name, data) VALUES (${q(it.id)}, ${q(k)}, ${q(it.files[k])}, X'${b.toString('hex')}');\n`; }
     }
     if (off + r.items.length >= r.total) break;
@@ -293,7 +309,7 @@ async function exportZip(lib, opts = {}) {
   const files = [], list = [], used = new Set();
   for (let off = 0; ; off += 500) { const { items } = await lib.db.list({ ...opts, limit: 500, offset: off }); if (!items.length) break;
     for (const it of items) { let base = slug(it.name), k = 2; while (used.has(base.toLowerCase())) base = `${slug(it.name)}_${k++}`; used.add(base.toLowerCase());
-      const e = { ...it, files: undefined }; for (const fk of Object.keys(it.files || {})) { const ext = extOf(it.files[fk]), nm = `${base}${fk === 'png' || fk === 'svg' ? '' : '.' + fk}.${ext}`; const bytes = await lib.readFileAny(it, fk); if (bytes) { files.push({ name: nm, bytes }); e[fk] = nm; } }
+      const e = { ...it, files: undefined }; { const m = await lib.db.getMeta(it.id); if (Object.keys(m).length) e.meta = m; } for (const fk of Object.keys(it.files || {})) { const ext = extOf(it.files[fk]), nm = `${base}${fk === 'png' || fk === 'svg' ? '' : '.' + fk}.${ext}`; const bytes = await lib.readFileAny(it, fk); if (bytes) { files.push({ name: nm, bytes }); e[fk] = nm; } }
       list.push(e); } }
   files.push({ name: 'library.json', bytes: Buffer.from(JSON.stringify({ library: lib.name, made: new Date().toISOString(), by: 'Craft clip-art server', items: list }, null, 1)) });
   return zip(files);
@@ -304,7 +320,7 @@ async function importEntries(lib, entries, { category, privacy } = {}) {
   if (!items) items = [...new Set(entries.filter((e) => /\.(png|jpe?g|gif|webp|svg|avif|bmp)$/i.test(e.name)).map((e) => e.name.replace(/^.*\//, '').replace(/\.[^.]+$/, '')))].map((n) => ({ name: n.replace(/[_-]+/g, ' '), png: [...by.keys()].find((k) => k.replace(/\.[^.]+$/, '') === n && !/\.svg$/i.test(k)), svg: [...by.keys()].find((k) => k === n + '.svg') }));
   const made = [];
   for (const it of items) { const pics = {}; for (const k of FILE_KINDS) if (it[k] && by.get(it[k])) { pics[k] = by.get(it[k]); pics[k + 'Ext'] = extOf(it[k]); } if (!pics.png && !pics.svg && !pics.anim && !pics.model) continue;
-    const meta = Object.fromEntries(COLS.filter((c) => it[c] !== undefined && c !== 'files' && c !== 'id').map((c) => [c, it[c]])); if (category && !meta.category) meta.category = category; if (privacy !== undefined) meta.privacy = privacy === 'me' ? 'me' : '';
+    const meta = Object.fromEntries(COLS.filter((c) => it[c] !== undefined && c !== 'files' && c !== 'id').map((c) => [c, it[c]])); if (it.meta && typeof it.meta === 'object') meta.meta = it.meta; if (category && !meta.category) meta.category = category; if (privacy !== undefined) meta.privacy = privacy === 'me' ? 'me' : '';
     made.push(await lib.save(meta, pics)); }
   return made;
 }
@@ -434,16 +450,16 @@ function serve(S) {
       if (p[1] === 'import' && req.method === 'POST') { const made = await importEntries(lib, unzip(await body(req)), { category: Q.category, privacy: Q.privacy }); return send(res, 200, { added: made.length, items: made.map((it) => shown(req, lib, it)) }); }
       if (p[1] === 'items') {
         const id = p[2];
-        if (!id && req.method === 'GET') { const r = await db.list({ q: Q.q || '', category: Q.category, type: Q.type, limit: Math.min(+Q.limit || 200, 5000), offset: +Q.offset || 0, all: mayWrite(req), since: Q.since || '', order: Q.order || '', starts: Q.starts || '', unsorted: !!Q.unsorted }); const hidden = mayWrite(req) ? 0 : (await db.list({ limit: 1 })).total - (await db.list({ limit: 1, all: false })).total; return send(res, 200, { total: r.total, hidden, items: r.items.map((it) => shown(req, lib, it)) }); } // (hidden: pictures only for me, left out because the key was not sent)
+        if (!id && req.method === 'GET') { const r = await db.list({ q: Q.q || '', category: Q.category, type: Q.type, limit: Math.min(+Q.limit || 200, 5000), offset: +Q.offset || 0, all: mayWrite(req), since: Q.since || '', order: Q.order || '', starts: Q.starts || '', unsorted: !!Q.unsorted, meta: APP_OK.test(Q.meta || '') ? Q.meta : '' }); if (APP_OK.test(Q.meta || '')) { const M = await db.metaFor(r.items.map((it) => it.id), Q.meta); r.items.forEach((it) => { it.meta = { [Q.meta]: M[it.id] ?? null }; }); } const hidden = mayWrite(req) ? 0 : (await db.list({ limit: 1 })).total - (await db.list({ limit: 1, all: false })).total; return send(res, 200, { total: r.total, hidden, items: r.items.map((it) => shown(req, lib, it)) }); } // (hidden: pictures only for me, left out because the key was not sent)
         // POST: a new item (or PATCH an old one) as JSON; pictures inside as base64: { png: 'base64', pngExt: 'png', svg: '<svg…' }
         if ((!id && req.method === 'POST') || (id && req.method === 'PATCH')) {
           const j = JSON.parse((await body(req)).toString('utf8') || '{}'), pics = {};
           for (const k of FILE_KINDS) if (j[k] !== undefined) { pics[k] = j[k] === null ? null : k === 'svg' && !j.svgBase64 ? Buffer.from(j[k]) : Buffer.from(j[k], 'base64'); pics[k + 'Ext'] = j[k + 'Ext']; delete j[k]; }
           if (id && !(await db.get(id))) return send(res, 404, { error: 'No such item.' });
-          return send(res, id ? 200 : 201, shown(req, lib, await lib.save({ ...j, id: id || j.id }, pics)));
+          const sv = shown(req, lib, await lib.save({ ...j, id: id || j.id }, pics)); sv.meta = await db.getMeta(sv.id); return send(res, id ? 200 : 201, sv);
         }
         if (id && p[3] && req.method === 'PUT') { const it = await db.get(id); if (!it) return send(res, 404, { error: 'No such item.' }); return send(res, 200, shown(req, lib, await lib.save({ id }, { [p[3]]: await body(req), [p[3] + 'Ext']: Q.ext || (p[3] === 'svg' ? 'svg' : 'png') }))); }
-        if (id && req.method === 'GET') { let it = (await db.get(id)) || (await db.byName(id)); if (mine(it) && !mayWrite(req)) it = null; return it ? send(res, 200, shown(req, lib, it)) : send(res, 404, { error: 'No such item.' }); }
+        if (id && req.method === 'GET') { let it = (await db.get(id)) || (await db.byName(id)); if (mine(it) && !mayWrite(req)) it = null; if (!it) return send(res, 404, { error: 'No such item.' }); const sv = shown(req, lib, it); sv.meta = await db.getMeta(it.id); return send(res, 200, sv); }
         if (id && req.method === 'DELETE') return (await lib.remove(id)) ? send(res, 200, { deleted: id }) : send(res, 404, { error: 'No such item.' });
       }
       send(res, 404, { error: 'Not found.' });
