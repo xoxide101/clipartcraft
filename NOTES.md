@@ -159,3 +159,10 @@
 - launcher.json: this app's card in the Craft Hub (the launcher at /craft/: an expanding pie of every app, read from each folder's launcher.json); launcher.png: its picture there
 - The Craft rail (the bar down the left) has the Craft Hub at the top, back to /craft/ from any page
 - See every app: https://github.com/xoxide101
+
+## 2026-12-26: look-ups (facets) for every item
+- Two small tables beside `items`: `facet` (name + value, once each) and `item_facet` (which item has which). Made by the server itself on start (CREATE IF NOT EXISTS); nothing else changes.
+- Look-ups: `app` (which apps use it), `part` (artwork, segment, corner, centre, decoration), `size` (s, m, l; 1/2/3 and light/mid/heavy are read as s/m/l), `art` (svg-bw, svg-colour, svg-picture, image), `stroke` (the pen, brush or finish), `set`. Words are tidied (segments → segment, colour/color → svg-colour, photo/png → image).
+- Send them with an item: `"facets": {"app": ["abdgcraft"], "part": "segment", "size": "2"}` (POST or PATCH; only the names given are replaced). When `art` is not given, it is guessed once from the files (SVG with ≤ 2 colours or “line art” → svg-bw, other SVG → svg-colour, PNG/JPG only → image).
+- Find by them on every list, A–Z bar and count: `/api/items?app=abdgcraft&part=segment,corner&size=m&art=svg-bw` (commas: any of these; names: all of them). `/api/facets` (with the same filters) gives every value with how many items have it, for pickers and side bars. Every item now carries `facets`.
+- Copies keep them: library-to-library copy, the SQL copy (`export.sql`, both dialects), and deleting an item removes its look-ups. Tested on a scratch server: normalising, guessing, filters, PATCH, counts, delete, and the SQLite copy loaded back.

@@ -18,6 +18,21 @@ function make_thumb(string $b): ?string {
   imagecopyresampled($t, $im, 0, 0, 0, 0, $tw, $th, $w, $h); ob_start(); imagepng($t); $out = (string) ob_get_clean(); imagedestroy($im); imagedestroy($t); return $out !== '' ? $out : null;
 }
 const TYPES = ['clipart', 'model'];
+// look-ups beside the picture (one small table of name + value, one link table: never a text list to filter on)
+//   app    which apps use it (abdgcraft, presscraft …)     part  artwork, segment, corner, decoration, centre …
+//   size   s, m, l (1 = s, 2 = m, 3 = l, as accents: light, mid, heavy)
+//   art    svg-bw, svg-colour, svg-picture (a painting or photo-like drawing kept as SVG), image (PNG/JPG only)
+//   stroke the pen or brush it is drawn with                set   the collection it came in
+const FACETS = ['app', 'part', 'size', 'art', 'stroke', 'set'];
+function facet_val(string $n, $v): string {
+  $v = mb_strtolower(trim((string) $v));
+  if ($n === 'size') $v = ['1' => 's', '2' => 'm', '3' => 'l', 'small' => 's', 'medium' => 'm', 'large' => 'l', 'light' => 's', 'mid' => 'm', 'heavy' => 'l'][$v] ?? $v;
+  if ($n === 'art') $v = ['bw' => 'svg-bw', 'line' => 'svg-bw', 'line art' => 'svg-bw', 'colour' => 'svg-colour', 'color' => 'svg-colour', 'svg-color' => 'svg-colour', 'picture' => 'svg-picture', 'painting' => 'svg-picture', 'photo' => 'image', 'raster' => 'image', 'png' => 'image', 'jpg' => 'image'][$v] ?? $v;
+  if ($n === 'part') $v = ['segments' => 'segment', 'corners' => 'corner', 'decorations' => 'decoration', 'centre piece' => 'centre', 'center' => 'centre', 'art' => 'artwork', 'picture' => 'artwork'][$v] ?? $v;
+  return mb_substr($v, 0, 120);
+}
+// the look-ups asked for in a query: ?part=segment,corner&size=m&art=svg-bw&app=abdgcraft (commas: any of these; names: all of them)
+function facets_of_query(array $Q): array { $o = []; foreach (FACETS as $n) if (isset($Q[$n]) && (string) $Q[$n] !== '') { $vs = array_values(array_filter(array_map(fn ($v) => facet_val($n, $v), explode(',', (string) $Q[$n])), 'strlen')); if ($vs) $o[$n] = $vs; } return $o; }
 const MIME = ['png' => 'image/png', 'svg' => 'image/svg+xml', 'gif' => 'image/gif', 'webp' => 'image/webp', 'apng' => 'image/apng', 'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'avif' => 'image/avif', 'bmp' => 'image/bmp', 'ico' => 'image/x-icon', 'tif' => 'image/tiff', 'tiff' => 'image/tiff', 'glb' => 'model/gltf-binary', 'gltf' => 'model/gltf+json', 'obj' => 'model/obj', 'stl' => 'model/stl', 'ply' => 'application/ply', '3mf' => 'model/3mf'];
 
 // ------------------------------------------------------------------ settings: clipart-settings.php (shared with the Node server)
@@ -111,6 +126,10 @@ class Library {
     if ($this->mysql) $this->db->exec('CREATE TABLE IF NOT EXISTS files (item VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, name VARCHAR(250), data LONGBLOB, PRIMARY KEY (item, kind))');
     // what apps know about an item (ABDCraft: its anchors, repeat unit, margins, merge zones …): one row per item per app
     $this->db->exec("CREATE TABLE IF NOT EXISTS item_meta (item VARCHAR(40) NOT NULL, app VARCHAR(40) NOT NULL, data $big, changed VARCHAR(40), PRIMARY KEY (item, app))" . ($this->mysql ? ' CHARACTER SET utf8mb4' : ''));
+    // look-ups (FACETS): the name + value pairs once, and which item has which
+    $this->db->exec('CREATE TABLE IF NOT EXISTS facet (id INTEGER PRIMARY KEY ' . ($this->mysql ? 'AUTO_INCREMENT' : 'AUTOINCREMENT') . ', name VARCHAR(30) NOT NULL, value VARCHAR(120) NOT NULL, UNIQUE (name, value))' . ($this->mysql ? ' CHARACTER SET utf8mb4' : ''));
+    $this->db->exec('CREATE TABLE IF NOT EXISTS item_facet (item VARCHAR(40) NOT NULL, facet INTEGER NOT NULL, PRIMARY KEY (item, facet)' . ($this->mysql ? ', KEY by_facet (facet)) CHARACTER SET utf8mb4' : ')'));
+    if (!$this->mysql) $this->db->exec('CREATE INDEX IF NOT EXISTS item_facet_by_facet ON item_facet (facet)');
     // item_meta.item compared with items.id in the same collation (else MySQL refuses: "Illegal mix of collations")
     if ($this->mysql) { try { $c = $this->db->query("SELECT TABLE_NAME t, COLLATION_NAME c FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND ((TABLE_NAME = 'items' AND COLUMN_NAME = 'id') OR (TABLE_NAME = 'item_meta' AND COLUMN_NAME = 'item'))")->fetchAll(PDO::FETCH_KEY_PAIR);
       if (!empty($c['items']) && ($c['item_meta'] ?? '') !== $c['items'] && preg_match('/^[a-z0-9_]+$/i', $c['items'])) { $cs = explode('_', $c['items'])[0]; $this->db->exec("ALTER TABLE item_meta CONVERT TO CHARACTER SET $cs COLLATE {$c['items']}"); } } catch (Throwable $e) { /* left as it is */ } }
@@ -127,18 +146,20 @@ class Library {
   private function nocase(): string { return $this->mysql ? '' : ' COLLATE NOCASE'; }
   // (starts: names beginning with these letters, or '0-9' (a digit) or '#' (neither a letter nor a digit): the A–Z bar)
   // (unsorted: only the pictures no AI has sorted yet: what the maintenance tool asks for)
+  public array $facetq = [];   // look-ups of the current query (facets_of_query): every list, count and A–Z bar uses them
   function filter(string $text, ?string $cat, ?string $type = null, bool $everyone = true, ?string $since = null, string $starts = '', bool $unsorted = false, string $meta = ''): array {
     $w = []; $a = []; if ($unsorted) $w[] = "COALESCE(sorted, '') = ''"; if ($meta !== '') { $w[] = $this->mysql ? 'EXISTS (SELECT 1 FROM item_meta m WHERE BINARY m.app = BINARY ? AND BINARY m.item = BINARY items.id)' : 'id IN (SELECT item FROM item_meta WHERE app = ?)'; $a[] = $meta; } // (as bytes on MySQL: the two tables may have different collations)
     if ($starts === '0-9') $w[] = "(SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"; elseif ($starts === '#') $w[] = "NOT (UPPER(SUBSTR(name, 1, 1)) BETWEEN 'A' AND 'Z' OR SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"; elseif ($starts !== '') { $w[] = "LOWER(name) LIKE ? ESCAPE '!'"; $a[] = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($starts)) . '%'; } if (!$everyone) { [$sw, $sa] = $this->see(); $w[] = $sw; array_push($a, ...$sa); } if ($since) { $w[] = 'changed > ?'; $a[] = $since; } if ($type) { $w[] = "COALESCE(type, 'clipart') = ?"; $a[] = $type; } $all = $this->mysql ? "CONCAT_WS(' ', name, original, seen, matched, tags, category, style, form, description)" : "(COALESCE(name,'') || ' ' || COALESCE(original,'') || ' ' || COALESCE(seen,'') || ' ' || COALESCE(matched,'') || ' ' || COALESCE(tags,'') || ' ' || COALESCE(category,'') || ' ' || COALESCE(style,'') || ' ' || COALESCE(form,'') || ' ' || COALESCE(description,''))";
     foreach (preg_split('/\s+/', mb_strtolower($text), -1, PREG_SPLIT_NO_EMPTY) as $word) { $w[] = "LOWER($all) LIKE ?"; $a[] = "%$word%"; }
     if ($cat !== null) { $w[] = "COALESCE(category, '') = ?"; $a[] = $cat; }
+    foreach ($this->facetq as $n => $vs) { $w[] = ($this->mysql ? 'EXISTS (SELECT 1 FROM item_facet x JOIN facet f ON f.id = x.facet WHERE BINARY x.item = BINARY items.id AND ' : 'id IN (SELECT x.item FROM item_facet x JOIN facet f ON f.id = x.facet WHERE ') . 'f.name = ? AND f.value IN (' . implode(',', array_fill(0, count($vs), '?')) . '))'; $a[] = $n; array_push($a, ...$vs); }
     return [$w ? 'WHERE ' . implode(' AND ', $w) : '', $a];
   }
   // (order 'changed': the order they were added or changed, new ones at the end: a reader paging through while pictures are
   // being added misses none; else by name)
   function list(string $text = '', ?string $cat = null, int $limit = 200, int $offset = 0, ?string $type = null, bool $all = true, ?string $since = null, string $order = '', string $starts = '', bool $unsorted = false, string $meta = ''): array {
     [$w, $a] = $this->filter($text, $cat, $type, $all, $since, $starts, $unsorted, $meta);
-    return ['total' => (int) $this->q("SELECT COUNT(*) n FROM items $w", $a)[0]['n'], 'items' => array_map([$this, 'row'], $this->q("SELECT * FROM items $w ORDER BY " . ($order === 'changed' ? 'changed, id' : "name{$this->nocase()}") . " LIMIT $limit OFFSET $offset", $a))];
+    return ['total' => (int) $this->q("SELECT COUNT(*) n FROM items $w", $a)[0]['n'], 'items' => $this->with_facets(array_map([$this, 'row'], $this->q("SELECT * FROM items $w ORDER BY " . ($order === 'changed' ? 'changed, id' : "name{$this->nocase()}") . " LIMIT $limit OFFSET $offset", $a)))];
   }
   // app meta: { app: data } for one item; one app's data for many items; set (null removes)
   function get_meta(string $id): array { $o = []; foreach ($this->q('SELECT app, data FROM item_meta WHERE item = ?', [$id]) as $r) $o[$r['app']] = json_decode((string) $r['data'], true); return $o; }
@@ -149,7 +170,21 @@ class Library {
     $j = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE); if (strlen($j) > 2000000) fail(413, "The $app meta is too big (2 MB at most).");
     $this->q(($this->mysql ? 'REPLACE' : 'INSERT OR REPLACE') . ' INTO item_meta (item, app, data, changed) VALUES (?, ?, ?, ?)', [$id, $app, $j, now()]);
   }
-  function get(string $id): ?array { return $this->row($this->q('SELECT * FROM items WHERE id = ?', [$id])[0] ?? null); }
+  function get(string $id): ?array { $r = $this->row($this->q('SELECT * FROM items WHERE id = ?', [$id])[0] ?? null); return $r ? $this->with_facets([$r])[0] : null; }
+  // look-ups: { name: [values] } for items; set some names for one item (the names given are replaced, others kept); counts
+  function with_facets(array $items): array { if (!$items) return $items; $ids = array_column($items, 'id'); $F = [];
+    foreach ($this->q('SELECT x.item, f.name, f.value FROM item_facet x JOIN facet f ON f.id = x.facet WHERE x.item IN (' . implode(',', array_fill(0, count($ids), '?')) . ') ORDER BY f.name, f.value', $ids) as $r) $F[$r['item']][$r['name']][] = $r['value'];
+    foreach ($items as &$it) $it['facets'] = (object) ($F[$it['id']] ?? []); return $items; }
+  function all_facets(): array { return $this->q('SELECT id, name, value FROM facet ORDER BY id'); }
+  function facet_id(string $n, string $v): int { $r = $this->q('SELECT id FROM facet WHERE name = ? AND value = ?', [$n, $v]); if ($r) return (int) $r[0]['id']; $this->q('INSERT INTO facet (name, value) VALUES (?, ?)', [$n, $v]); return (int) $this->db->lastInsertId(); }
+  function put_facets(string $id, array $F): void {
+    foreach ($F as $n => $vs) { if (!in_array($n, FACETS, true)) fail(400, 'Look-ups are ' . implode(', ', FACETS) . '.');
+      $this->q('DELETE FROM item_facet WHERE item = ? AND facet IN (SELECT id FROM facet WHERE name = ?)', [$id, $n]);
+      foreach (array_unique(array_filter(array_map(fn ($v) => facet_val($n, $v), is_array($vs) ? $vs : [$vs]), 'strlen')) as $v) $this->q(($this->mysql ? 'INSERT IGNORE' : 'INSERT OR IGNORE') . ' INTO item_facet (item, facet) VALUES (?, ?)', [$id, $this->facet_id($n, $v)]); } }
+  // what kind of art it is, when the sender did not say: from its files and colours (exceptions are set by hand)
+  function guess_art(array $it): ?string { $f = $it['files'] ?? []; if (!empty($f['svg'])) return (isset($it['colours']) && $it['colours'] !== null && (int) $it['colours'] <= 2) || preg_match('/line art|black and white|\bbw\b/i', (string) ($it['form'] ?? '') . ' ' . (string) ($it['style'] ?? '')) ? 'svg-bw' : 'svg-colour'; return !empty($f['png']) || !empty($f['jpg']) ? 'image' : null; }
+  function facet_counts(string $text, ?string $cat, bool $all): array { [$w, $a] = $this->filter($text, $cat, null, $all);
+    return array_map(fn ($r) => ['name' => $r['name'], 'value' => $r['value'], 'n' => (int) $r['n']], $this->q('SELECT f.name, f.value, COUNT(*) n FROM item_facet x JOIN facet f ON f.id = x.facet WHERE x.item IN (SELECT id FROM items ' . $w . ') GROUP BY f.name, f.value ORDER BY f.name, f.value', $a)); }
   function by_name(string $n): ?array { return $this->row($this->q("SELECT * FROM items WHERE name = ?{$this->nocase()}", [$n])[0] ?? null); }
   // how many names begin with each letter (depth 1), or with each first three letters (depth 3): the A–Z bar
   function letters(string $text, ?string $cat, bool $all, string $starts, int $depth): array { [$w, $a] = $this->filter($text, $cat, null, $all, null, $starts); $e = $depth >= 3 ? 'LOWER(SUBSTR(name, 1, 3))' : 'UPPER(SUBSTR(name, 1, 1))'; return array_map(fn ($r) => ['k' => (string) $r['k'], 'n' => (int) $r['n']], $this->q("SELECT $e k, COUNT(*) n FROM items $w GROUP BY $e ORDER BY $e", $a)); }
@@ -212,9 +247,12 @@ class Library {
     $r = []; foreach (COLS as $c) $r[] = $c === 'tags' ? (is_array($it['tags'] ?? null) ? implode(', ', $it['tags']) : ($it['tags'] ?? '')) : ($c === 'files' ? json_encode((object) $it['files']) : ($it[$c] ?? null));
     $this->q(($this->mysql ? 'REPLACE' : 'INSERT OR REPLACE') . ' INTO items (' . implode(',', COLS) . ') VALUES (' . implode(',', array_fill(0, count(COLS), '?')) . ')', $r);
     if (isset($meta['meta']) && is_array($meta['meta'])) foreach ($meta['meta'] as $app => $data) $this->put_meta($it['id'], (string) $app, $data);
+    $F = isset($meta['facets']) && (is_array($meta['facets']) || is_object($meta['facets'])) ? (array) $meta['facets'] : [];   // (an object when copied from another library)
+    if (!isset($F['art']) && (!$old || array_key_exists('svg', $pics) || array_key_exists('png', $pics)) && !$this->q('SELECT 1 FROM item_facet x JOIN facet f ON f.id = x.facet WHERE x.item = ? AND f.name = ?', [$it['id'], 'art'])) { $g = $this->guess_art($it); if ($g) $F['art'] = $g; }
+    if ($F) $this->put_facets($it['id'], $F);
     return $this->get($it['id']);
   }
-  function remove(string $id): bool { $it = $this->get($id); if (!$it) return false; foreach ($it['files'] as $f) @unlink($this->files . '/' . $f); if ($this->mysql) $this->q('DELETE FROM files WHERE item = ?', [$id]); $this->q('DELETE FROM item_meta WHERE item = ?', [$id]); $this->q('DELETE FROM items WHERE id = ?', [$id]); return true; }
+  function remove(string $id): bool { $it = $this->get($id); if (!$it) return false; foreach ($it['files'] as $f) @unlink($this->files . '/' . $f); if ($this->mysql) $this->q('DELETE FROM files WHERE item = ?', [$id]); $this->q('DELETE FROM item_meta WHERE item = ?', [$id]); $this->q('DELETE FROM item_facet WHERE item = ?', [$id]); $this->q('DELETE FROM items WHERE id = ?', [$id]); return true; }
 }
 
 // ------------------------------------------------------------------ http
@@ -373,7 +411,9 @@ try {
   // where it can be reached from: the web server's own address (whoever can open this site can use it)
   if ($what === 'info') out(200, ['server' => 'Craft clip-art server (PHP)', 'version' => VERSION, 'api' => 1, 'limits' => body_limits(512 << 20, $packet), 'writable' => $may_write, 'account' => $acct ? ['name' => $me_name, 'right' => $arole, 'groups' => $groups] : null, 'main' => $C['main'], 'libraries' => array_map(fn ($c) => ['name' => $c['name'], 'database' => $c['db'] ?? 'sqlite'], $C['connections']),
     'reach' => ['kind' => 'php', 'host' => gethostname() ?: '', 'shared' => true, 'here' => $base, 'addresses' => array_values(array_unique(array_filter([$base, !empty($_SERVER['SERVER_ADDR']) && $_SERVER['SERVER_ADDR'] !== '127.0.0.1' && $_SERVER['SERVER_ADDR'] !== '::1' ? preg_replace('#//[^/:]+#', '//' . (str_contains($_SERVER['SERVER_ADDR'], ':') ? '[' . $_SERVER['SERVER_ADDR'] . ']' : $_SERVER['SERVER_ADDR']), $base, 1) : ''])))]]);
-  $lib = $lib_of($Q['library'] ?? null); $lib->viewer = $see_all ? null : ['owner' => $me_name, 'groups' => $groups];
+  $lib = $lib_of($Q['library'] ?? null); $lib->viewer = $see_all ? null : ['owner' => $me_name, 'groups' => $groups]; $lib->facetq = facets_of_query($Q);
+  // the look-ups with how many items have each (within the other filters asked for): for pickers, menus and side bars
+  if ($what === 'facets' && $method === 'GET') out(200, ['names' => FACETS, 'facets' => $lib->facet_counts((string) ($Q['q'] ?? ''), isset($Q['category']) ? (string) $Q['category'] : null, $see_all)]);
   if ($what === 'pngcheck' && $method === 'GET') { if (!$see_all) fail(403, 'The PNG check needs the key, or the login of an editor or the admin.'); out(200, $lib->png_check()); }
   if ($what === 'categories') out(200, $lib->categories($see_all));
   if ($what === 'letters') out(200, $lib->letters((string) ($Q['q'] ?? ''), isset($Q['category']) ? (string) $Q['category'] : null, $see_all, (string) ($Q['starts'] ?? ''), (int) ($Q['depth'] ?? 1)));
@@ -387,13 +427,16 @@ try {
     header('Content-Disposition: attachment; filename="' . slug($lib->name) . ' clip art' . ($sqlite ? ' (SQLite)' : '') . '.sql"');
     echo '-- Craft clip-art library “' . $lib->name . '”, ' . now() . ": the items and their pictures (files).\n-- " . ($sqlite ? 'SQLite: sqlite3 clipart.sqlite < this.sql' : 'MySQL/MariaDB: mysql -u USER -p DATABASE < this.sql, or phpMyAdmin › Import') . "\n";
     if (!$sqlite) echo "SET NAMES utf8mb4;\n";
+    echo "DROP TABLE IF EXISTS item_facet;\nDROP TABLE IF EXISTS facet;\nCREATE TABLE IF NOT EXISTS facet (id INTEGER PRIMARY KEY" . ($sqlite ? ' AUTOINCREMENT' : ' AUTO_INCREMENT') . ", name VARCHAR(30) NOT NULL, value VARCHAR(120) NOT NULL, UNIQUE (name, value))$cs;\nCREATE TABLE IF NOT EXISTS item_facet (item VARCHAR(40) NOT NULL, facet INTEGER NOT NULL, PRIMARY KEY (item, facet))$cs;\n";
     echo "DROP TABLE IF EXISTS item_meta;\nCREATE TABLE IF NOT EXISTS item_meta (item VARCHAR(40) NOT NULL, app VARCHAR(40) NOT NULL, data $big, changed VARCHAR(40), PRIMARY KEY (item, app))$cs;\n";
     echo "DROP TABLE IF EXISTS items;\nDROP TABLE IF EXISTS files;\nCREATE TABLE IF NOT EXISTS items (id VARCHAR(40) PRIMARY KEY, type VARCHAR(20), name VARCHAR(200) NOT NULL, original VARCHAR(200), seen VARCHAR(200), matched VARCHAR(200), category VARCHAR(200), style VARCHAR(40), form VARCHAR(40), tags $big, description $big, kind VARCHAR(20), width INTEGER, height INTEGER, frames INTEGER, colours INTEGER, source VARCHAR(500), author VARCHAR(200), licence VARCHAR(200), hash VARCHAR(64), privacy VARCHAR(60), owner VARCHAR(60), sorted VARCHAR(120), added VARCHAR(40), changed VARCHAR(40), files $big)$cs;\n";
     echo 'CREATE TABLE IF NOT EXISTS files (item VARCHAR(40) NOT NULL, kind VARCHAR(20) NOT NULL, name VARCHAR(250), data ' . ($sqlite ? 'BLOB' : 'LONGBLOB') . ", PRIMARY KEY (item, kind))$cs;\nBEGIN;\n";
+    foreach ($lib->all_facets() as $f) echo 'INSERT INTO facet (id, name, value) VALUES (' . (int) $f['id'] . ', ' . $q($f['name']) . ', ' . $q($f['value']) . ");\n";
     for ($off = 0; ; $off += 200) { $r = $lib->list('', null, 200, $off); if (!$r['items']) break;
       foreach ($r['items'] as $it) { $v = []; foreach (COLS as $c) $v[] = $q($c === 'tags' ? implode(', ', $it['tags']) : ($c === 'files' ? json_encode((object) $it['files'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : ($it[$c] ?? null)));
         echo 'INSERT INTO items (' . implode(', ', COLS) . ') VALUES (' . implode(', ', $v) . ");\n";
         foreach ($lib->get_meta($it['id']) as $app => $data) echo 'INSERT INTO item_meta (item, app, data, changed) VALUES (' . $q($it['id']) . ', ' . $q((string) $app) . ', ' . $q(json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) . ', ' . $q($it['changed'] ?? null) . ");\n";
+        foreach ((array) ($it['facets'] ?? []) as $fn => $fvs) foreach ($fvs as $fv) echo 'INSERT INTO item_facet (item, facet) SELECT ' . $q($it['id']) . ', id FROM facet WHERE name = ' . $q((string) $fn) . ' AND value = ' . $q((string) $fv) . ";\n";
         foreach ($it['files'] as $k => $f) { $b = $lib->read_file($it, $k); if ($b !== null) echo 'INSERT INTO files (item, kind, name, data) VALUES (' . $q($it['id']) . ', ' . $q($k) . ', ' . $q($f) . ", X'" . bin2hex($b) . "');\n"; }
         flush(); }
       if ($off + count($r['items']) >= $r['total']) break; }
