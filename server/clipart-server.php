@@ -23,12 +23,16 @@ const TYPES = ['clipart', 'model'];
 //   size   s, m, l (1 = s, 2 = m, 3 = l, as accents: light, mid, heavy)
 //   art    svg-bw, svg-colour, svg-picture (a painting or photo-like drawing kept as SVG), image (PNG/JPG only)
 //   stroke the pen or brush it is drawn with                set   the collection it came in
-const FACETS = ['app', 'part', 'size', 'art', 'stroke', 'set'];
+//   subject what it shows (network hardware, office, holidays, plants …): one field any app can browse by
+//   marks  what it is made of / made for: seg, corner, deco, brush, stamp, math (the marks shown on every preview)
+const FACETS = ['app', 'part', 'size', 'art', 'stroke', 'set', 'subject', 'marks'];
 function facet_val(string $n, $v): string {
   $v = mb_strtolower(trim((string) $v));
   if ($n === 'size') $v = ['1' => 's', '2' => 'm', '3' => 'l', 'small' => 's', 'medium' => 'm', 'large' => 'l', 'light' => 's', 'mid' => 'm', 'heavy' => 'l'][$v] ?? $v;
   if ($n === 'art') $v = ['bw' => 'svg-bw', 'line' => 'svg-bw', 'line art' => 'svg-bw', 'colour' => 'svg-colour', 'color' => 'svg-colour', 'svg-color' => 'svg-colour', 'picture' => 'svg-picture', 'painting' => 'svg-picture', 'photo' => 'image', 'raster' => 'image', 'png' => 'image', 'jpg' => 'image'][$v] ?? $v;
-  if ($n === 'part') $v = ['segments' => 'segment', 'corners' => 'corner', 'decorations' => 'decoration', 'centre piece' => 'centre', 'center' => 'centre', 'art' => 'artwork', 'picture' => 'artwork'][$v] ?? $v;
+  if ($n === 'subject') $v = ['network' => 'network hardware', 'networking' => 'network hardware', 'network devices' => 'network hardware', 'desk' => 'desk objects', 'holiday' => 'holidays'][$v] ?? $v;
+  if ($n === 'marks') $v = ['segment' => 'seg', 'line' => 'seg', 'decoration' => 'deco', 'maths' => 'math', 'formula' => 'math'][$v] ?? $v;
+  if ($n === 'part') $v = ['segments' => 'segment', 'line' => 'segment', 'lines' => 'segment', 'brushes' => 'brush', 'stamps' => 'stamp', 'corners' => 'corner', 'decorations' => 'decoration', 'centre piece' => 'centre', 'center' => 'centre', 'art' => 'artwork', 'picture' => 'artwork'][$v] ?? $v;
   return mb_substr($v, 0, 120);
 }
 // the look-ups asked for in a query: ?part=segment,corner&size=m&art=svg-bw&app=abdgcraft (commas: any of these; names: all of them)

@@ -93,3 +93,13 @@ ABDCraft’s record (`format: "abd-art"`, `v: 1`): `kind` (seg, corner, design),
 or design’s margin box), `anchors` (named points: `{ id, at: [x, y] }`), `mz` (merge-zone settings), `ends` (where its
 lines cross each end, 0–1 across the band: `{ a: […], b: […] }`), `src` (the drawing before merging, when it differs
 from the SVG), `stats` (paths, points, made, by).
+
+## Look-ups (facets)
+Every item can carry look-ups: name + value pairs used to pull just what an app needs.
+Names: `app` (which app made or uses it), `part` (segment, corner, decoration, artwork, brush, stamp, book-skin, texture …),
+`size` (1 2 3 or s m l for segments), `art` (svg-bw, svg-colour, picture, image), `stroke`, `set`, `subject` (what it shows:
+"network hardware", "shelf", "flowers" …) and `marks` (seg, math, brush, stamp …).
+- `GET /api/items?part=segment&size=2&subject=shelf` — any look-up as a query value; commas = any of them.
+- `GET /api/facets` — the names and how many items have each value.
+- Short forms are understood: `subject=network` → network hardware, `marks=segment` → seg, `part=line` → segment, `brushes` → brush, `stamps` → stamp.
+- An unknown look-up name answers 400 with the list of names.
