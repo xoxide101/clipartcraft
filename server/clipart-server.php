@@ -25,14 +25,16 @@ const TYPES = ['clipart', 'model'];
 //   stroke the pen or brush it is drawn with                set   the collection it came in
 //   subject what it shows (network hardware, office, holidays, plants …): one field any app can browse by
 //   marks  what it is made of / made for: seg, corner, deco, brush, stamp, math (the marks shown on every preview)
-const FACETS = ['app', 'part', 'size', 'art', 'stroke', 'set', 'subject', 'marks'];
+//   layers the four-layer code (docs/four-layers.md): which of Ground, Form, Ink, Light it holds, always in that order: g, f, i, fi, gfil …
+const FACETS = ['app', 'part', 'size', 'art', 'stroke', 'set', 'subject', 'marks', 'layers'];
 function facet_val(string $n, $v): string {
   $v = mb_strtolower(trim((string) $v));
   if ($n === 'size') $v = ['1' => 's', '2' => 'm', '3' => 'l', 'small' => 's', 'medium' => 'm', 'large' => 'l', 'light' => 's', 'mid' => 'm', 'heavy' => 'l'][$v] ?? $v;
   if ($n === 'art') $v = ['bw' => 'svg-bw', 'line' => 'svg-bw', 'line art' => 'svg-bw', 'colour' => 'svg-colour', 'color' => 'svg-colour', 'svg-color' => 'svg-colour', 'picture' => 'svg-picture', 'painting' => 'svg-picture', 'photo' => 'image', 'raster' => 'image', 'png' => 'image', 'jpg' => 'image'][$v] ?? $v;
   if ($n === 'subject') $v = ['network' => 'network hardware', 'networking' => 'network hardware', 'network devices' => 'network hardware', 'desk' => 'desk objects', 'holiday' => 'holidays'][$v] ?? $v;
   if ($n === 'marks') $v = ['segment' => 'seg', 'line' => 'seg', 'decoration' => 'deco', 'maths' => 'math', 'formula' => 'math'][$v] ?? $v;
-  if ($n === 'part') $v = ['segments' => 'segment', 'line' => 'segment', 'lines' => 'segment', 'brushes' => 'brush', 'stamps' => 'stamp', 'corners' => 'corner', 'decorations' => 'decoration', 'centre piece' => 'centre', 'center' => 'centre', 'art' => 'artwork', 'picture' => 'artwork'][$v] ?? $v;
+  if ($n === 'part') $v = ['segments' => 'segment', 'line' => 'segment', 'lines' => 'segment', 'brushes' => 'brush', 'stamps' => 'stamp', 'corners' => 'corner', 'decorations' => 'decoration', 'centre piece' => 'centre', 'center' => 'centre', 'art' => 'artwork', 'textures' => 'texture', 'paper texture' => 'texture', 'surface' => 'texture', 'surfaces' => 'texture', 'picture' => 'artwork'][$v] ?? $v;
+  if ($n === 'layers') { $w = preg_replace(['/ground/', '/form/', '/ink/', '/light/'], ['g', 'f', 'i', 'l'], $v); $o = ''; foreach (['g', 'f', 'i', 'l'] as $c) if (str_contains($w, $c)) $o .= $c; $v = $o; }   // (any spelling → the code in order)
   return mb_substr($v, 0, 120);
 }
 // the look-ups asked for in a query: ?part=segment,corner&size=m&art=svg-bw&app=abdgcraft (commas: any of these; names: all of them)
