@@ -150,20 +150,25 @@ class Library {
   private function nocase(): string { return $this->mysql ? '' : ' COLLATE NOCASE'; }
   // (starts: names beginning with these letters, or '0-9' (a digit) or '#' (neither a letter nor a digit): the A–Z bar)
   // (unsorted: only the pictures no AI has sorted yet: what the maintenance tool asks for)
+  public array $hashq = [];   // ?hash=a,b: items whose hash is one of these (the same picture, a book’s fingerprint): find a twin from any app
   public array $facetq = [];   // look-ups of the current query (facets_of_query): every list, count and A–Z bar uses them
   function filter(string $text, ?string $cat, ?string $type = null, bool $everyone = true, ?string $since = null, string $starts = '', bool $unsorted = false, string $meta = ''): array {
     $w = []; $a = []; if ($unsorted) $w[] = "COALESCE(sorted, '') = ''"; if ($meta !== '') { $w[] = $this->mysql ? 'EXISTS (SELECT 1 FROM item_meta m WHERE BINARY m.app = BINARY ? AND BINARY m.item = BINARY items.id)' : 'id IN (SELECT item FROM item_meta WHERE app = ?)'; $a[] = $meta; } // (as bytes on MySQL: the two tables may have different collations)
     if ($starts === '0-9') $w[] = "(SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"; elseif ($starts === '#') $w[] = "NOT (UPPER(SUBSTR(name, 1, 1)) BETWEEN 'A' AND 'Z' OR SUBSTR(name, 1, 1) BETWEEN '0' AND '9')"; elseif ($starts !== '') { $w[] = "LOWER(name) LIKE ? ESCAPE '!'"; $a[] = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], mb_strtolower($starts)) . '%'; } if (!$everyone) { [$sw, $sa] = $this->see(); $w[] = $sw; array_push($a, ...$sa); } if ($since) { $w[] = 'changed > ?'; $a[] = $since; } if ($type) { $w[] = "COALESCE(type, 'clipart') = ?"; $a[] = $type; } $all = $this->mysql ? "CONCAT_WS(' ', name, original, seen, matched, tags, category, style, form, description)" : "(COALESCE(name,'') || ' ' || COALESCE(original,'') || ' ' || COALESCE(seen,'') || ' ' || COALESCE(matched,'') || ' ' || COALESCE(tags,'') || ' ' || COALESCE(category,'') || ' ' || COALESCE(style,'') || ' ' || COALESCE(form,'') || ' ' || COALESCE(description,''))";
     foreach (preg_split('/\s+/', mb_strtolower($text), -1, PREG_SPLIT_NO_EMPTY) as $word) { $w[] = "LOWER($all) LIKE ?"; $a[] = "%$word%"; }
     if ($cat !== null) { $w[] = "COALESCE(category, '') = ?"; $a[] = $cat; }
+    if ($this->hashq) { $w[] = 'LOWER(COALESCE(hash, \'\')) IN (' . implode(',', array_fill(0, count($this->hashq), '?')) . ')'; array_push($a, ...$this->hashq); }
     foreach ($this->facetq as $n => $vs) { $w[] = ($this->mysql ? 'EXISTS (SELECT 1 FROM item_facet x JOIN facet f ON f.id = x.facet WHERE BINARY x.item = BINARY items.id AND ' : 'id IN (SELECT x.item FROM item_facet x JOIN facet f ON f.id = x.facet WHERE ') . 'f.name = ? AND f.value IN (' . implode(',', array_fill(0, count($vs), '?')) . '))'; $a[] = $n; array_push($a, ...$vs); }
     return [$w ? 'WHERE ' . implode(' AND ', $w) : '', $a];
   }
+  // sort orders (?order=): '' or name A–Z · name-desc Z–A · newest · oldest · changed (paging order) · category (then name) · size (largest first)
+  function order_by(string $o): string { $n = "name{$this->nocase()}";
+    return ['changed' => 'changed, id', 'newest' => 'added DESC, id', 'oldest' => 'added, id', 'name-desc' => "$n DESC", 'category' => "COALESCE(category, ''){$this->nocase()}, $n", 'size' => 'COALESCE(width, 0) * COALESCE(height, 0) DESC, ' . $n][$o] ?? $n; }
   // (order 'changed': the order they were added or changed, new ones at the end: a reader paging through while pictures are
   // being added misses none; else by name)
   function list(string $text = '', ?string $cat = null, int $limit = 200, int $offset = 0, ?string $type = null, bool $all = true, ?string $since = null, string $order = '', string $starts = '', bool $unsorted = false, string $meta = ''): array {
     [$w, $a] = $this->filter($text, $cat, $type, $all, $since, $starts, $unsorted, $meta);
-    return ['total' => (int) $this->q("SELECT COUNT(*) n FROM items $w", $a)[0]['n'], 'items' => $this->with_facets(array_map([$this, 'row'], $this->q("SELECT * FROM items $w ORDER BY " . ($order === 'changed' ? 'changed, id' : "name{$this->nocase()}") . " LIMIT $limit OFFSET $offset", $a)))];
+    return ['total' => (int) $this->q("SELECT COUNT(*) n FROM items $w", $a)[0]['n'], 'items' => $this->with_facets(array_map([$this, 'row'], $this->q("SELECT * FROM items $w ORDER BY " . $this->order_by($order) . " LIMIT $limit OFFSET $offset", $a)))];
   }
   // app meta: { app: data } for one item; one app's data for many items; set (null removes)
   function get_meta(string $id): array { $o = []; foreach ($this->q('SELECT app, data FROM item_meta WHERE item = ?', [$id]) as $r) $o[$r['app']] = json_decode((string) $r['data'], true); return $o; }
@@ -415,7 +420,7 @@ try {
   // where it can be reached from: the web server's own address (whoever can open this site can use it)
   if ($what === 'info') out(200, ['server' => 'Craft clip-art server (PHP)', 'version' => VERSION, 'api' => 1, 'limits' => body_limits(512 << 20, $packet), 'writable' => $may_write, 'account' => $acct ? ['name' => $me_name, 'right' => $arole, 'groups' => $groups] : null, 'main' => $C['main'], 'libraries' => array_map(fn ($c) => ['name' => $c['name'], 'database' => $c['db'] ?? 'sqlite'], $C['connections']),
     'reach' => ['kind' => 'php', 'host' => gethostname() ?: '', 'shared' => true, 'here' => $base, 'addresses' => array_values(array_unique(array_filter([$base, !empty($_SERVER['SERVER_ADDR']) && $_SERVER['SERVER_ADDR'] !== '127.0.0.1' && $_SERVER['SERVER_ADDR'] !== '::1' ? preg_replace('#//[^/:]+#', '//' . (str_contains($_SERVER['SERVER_ADDR'], ':') ? '[' . $_SERVER['SERVER_ADDR'] . ']' : $_SERVER['SERVER_ADDR']), $base, 1) : ''])))]]);
-  $lib = $lib_of($Q['library'] ?? null); $lib->viewer = $see_all ? null : ['owner' => $me_name, 'groups' => $groups]; $lib->facetq = facets_of_query($Q);
+  $lib = $lib_of($Q['library'] ?? null); $lib->viewer = $see_all ? null : ['owner' => $me_name, 'groups' => $groups]; $lib->facetq = facets_of_query($Q); $lib->hashq = array_values(array_filter(array_map(fn ($h) => strtolower(preg_replace('/[^0-9a-f]/i', '', $h)), explode(',', (string) ($Q['hash'] ?? ''))), 'strlen'));
   // the look-ups with how many items have each (within the other filters asked for): for pickers, menus and side bars
   if ($what === 'facets' && $method === 'GET') out(200, ['names' => FACETS, 'facets' => $lib->facet_counts((string) ($Q['q'] ?? ''), isset($Q['category']) ? (string) $Q['category'] : null, $see_all)]);
   if ($what === 'pngcheck' && $method === 'GET') { if (!$see_all) fail(403, 'The PNG check needs the key, or the login of an editor or the admin.'); out(200, $lib->png_check()); }

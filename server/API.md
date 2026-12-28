@@ -101,5 +101,8 @@ Names: `app` (which app made or uses it), `part` (segment, corner, decoration, a
 "network hardware", "shelf", "flowers" …) and `marks` (seg, math, brush, stamp …).
 - `GET /api/items?part=segment&size=2&subject=shelf` — any look-up as a query value; commas = any of them.
 - `GET /api/facets` — the names and how many items have each value.
+- `GET /api/items?hash=<sha256>[,<sha256>…]` — the items with that hash: the same picture sent from any app (ABDGCraft sends a book’s fingerprint, made when the book was saved, as its hash; everything else: SHA-256 of its SVG master).
+- `GET /api/items?order=` — sort: (empty) name A–Z · `name-desc` · `newest` · `oldest` · `changed` (paging order) · `category` (then name) · `size` (largest first). The same on the PHP and Node servers.
+- The shared clip-art picker (clipart-picker.js) shows **Part**, **Subject** and **Sort** beside the categories when a server has look-ups; an app can open it narrowed: `CraftClipartPicker.open({ part: 'corner', subject: 'network hardware', order: 'newest' })`.
 - Short forms are understood: `subject=network` → network hardware, `marks=segment` → seg, `part=line` → segment, `brushes` → brush, `stamps` → stamp.
 - An unknown look-up name answers 400 with the list of names.
